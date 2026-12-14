@@ -120,10 +120,10 @@ let auth;
 let db;
 let collectionRef;
 
-$("loginBtn").disabled = true;
-
 const $ = id => document.getElementById(id);
 const esc = s => String(s??"").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+$("loginBtn").disabled = true;
 
 function fromFirestore(item){
   const data = item.data();
