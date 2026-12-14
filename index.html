@@ -79,8 +79,8 @@
 </header>
 
 <div id="loginBox">
-  <span style="font-size:.85rem;color:var(--dim)">DJ password:</span>
-  <input type="password" id="pwInput" placeholder="Enter password">
+  <input type="email" id="emailInput" placeholder="DJ email" autocomplete="username">
+  <input type="password" id="pwInput" placeholder="Password" autocomplete="current-password">
   <button class="btn small" id="doLogin">Login</button>
   <span id="loginErr" style="color:var(--bad);font-size:.8rem"></span>
 </div>
@@ -127,10 +127,14 @@ const LS_KEY = "djScheduleBoard_v2";
 
 /* ================= STATE ================= */
 let entries = JSON.parse(localStorage.getItem(LS_KEY) || "[]");
-let isAdmin = sessionStorage.getItem("djAdmin") === "1";
+let isAdmin = false;
 /* Detect when page runs inside the Second Life viewer media */
 let inSL = /SecondLife/i.test(navigator.userAgent);
 let slPreview = false;
+let auth;
+let db;
+let firebaseAPI;
+let firebaseReady = false;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s??"").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -210,81 +214,152 @@ function editEntry(id){
   $("editor").style.display = "block";
   $("editor").scrollIntoView({behavior:"smooth"});
 }
-function delEntry(id){
-  if(!confirm("Delete this slot?")) return;
-  entries = entries.filter(x=>x.id!==id);
-  save(); render(); flash("Slot deleted");
-}
-$("addBtn").onclick = () => {
-  $("editorTitle").textContent = "Add Schedule Slot";
-  ["f_dj","f_avatar","f_loc","f_host","f_date","f_time","f_timeEnd","f_slurl","f_lm"].forEach(i=>$(i).value="");
-  $("f_genre").value = "";
-  $("f_id").value = "";
-  $("editor").style.display = "block";
-  $("editor").scrollIntoView({behavior:"smooth"});
-};
-$("cancelBtn").onclick = () => $("editor").style.display = "none";
-
-$("saveBtn").onclick = () => {
-  for(const k of ["dj","loc","host","date","time","genre"]){
-    if(!$("f_"+k).value.trim()){ flash("Please fill: " + k.toUpperCase()); return; }
-  }
-  const data = {
-    id: $("f_id").value || Date.now().toString(36),
-    dj: $("f_dj").value.trim(), avatar: $("f_avatar").value.trim(),
-    loc: $("f_loc").value.trim(), host: $("f_host").value.trim(),
-    date: $("f_date").value, time: $("f_time").value, timeEnd: $("f_timeEnd").value,
-    genre: $("f_genre").value, slurl: $("f_slurl").value.trim(), lm: $("f_lm").value.trim()
-  };
-  const i = entries.findIndex(x=>x.id===data.id);
-  if(i>=0) entries[i]=data; else entries.push(data);
-  save(); render();
-  $("editor").style.display = "none";
-  flash("Slot saved ✔");
-};
-
-$("loginBtn").onclick = () => {
-  if(isAdmin){ isAdmin=false; sessionStorage.removeItem("djAdmin"); render(); return; }
-  $("loginBox").style.display = $("loginBox").style.display==="flex" ? "none" : "flex";
-};
-$("doLogin").onclick = () => {
-  if($("pwInput").value === ADMIN_PASSWORD){
-    isAdmin = true; sessionStorage.setItem("djAdmin","1");
-    $("loginBox").style.display="none"; $("pwInput").value=""; $("loginErr").textContent="";
-    render(); flash("Welcome back, DJ! 🎛️");
-  } else { $("loginErr").textContent = "Wrong password"; }
-};
-$("pwInput").addEventListener("keydown", e=>{ if(e.key==="Enter") $("doLogin").click(); });
-
-$("exportBtn").onclick = () => {
-  const blob = new Blob([JSON.stringify(entries,null,2)],{type:"application/json"});
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob); a.download = "dj-schedule.json"; a.click();
-};
-$("importBtn").onclick = () => {
-  const inp = document.createElement("input");
-  inp.type="file"; inp.accept=".json";
-  inp.onchange = () => {
-    const r = new FileReader();
-    r.onload = () => {
+async function delEntry(id){
+      if(!confirm("Delete this slot?")) return;
       try{
-        const data = JSON.parse(r.result);
-        if(Array.isArray(data)){ entries = data; save(); render(); flash("Schedule imported ✔"); }
-      }catch(e){ flash("Invalid file"); }
+        await firebaseAPI.deleteDoc(firebaseAPI.doc(db, "schedule", id));
+        entries = entries.filter(x=>x.id!==id);
+        save(); render(); flash("Slot deleted");
+      }catch(error){
+        flash("Delete failed: " + error.message);
+      }
+    }
+    $ ("addBtn").onclick = () => {
+      $("editorTitle").textContent = "Add Schedule Slot";
+      ["f_dj","f_avatar","f_loc","f_host","f_date","f_time","f_timeEnd","f_slurl","f_lm"].forEach(i=>$(i).value="");
+      $("f_genre").value = "";
+      $("f_id").value = "";
+      $("editor").style.display = "block";
+      $("editor").scrollIntoView({behavior:"smooth"});
     };
-    r.readAsText(inp.files[0]);
-  };
-  inp.click();
-};
-$("slViewBtn").onclick = () => { slPreview = !slPreview; render(); };
+    $("cancelBtn").onclick = () => $("editor").style.display = "none";
 
-function flash(msg){
-  const s = $("statusMsg");
-  s.textContent = msg; s.style.display = "block";
-  clearTimeout(s._t); s._t = setTimeout(()=>s.style.display="none", 2500);
-}
+    $("saveBtn").onclick = async () => {
+      for(const k of ["dj","loc","host","date","time","genre"]){
+        if(!$("f_"+k).value.trim()){ flash("Please fill: " + k.toUpperCase()); return; }
+      }
+      const data = {
+        id: $("f_id").value || Date.now().toString(36),
+        dj: $("f_dj").value.trim(), avatar: $("f_avatar").value.trim(),
+        loc: $("f_loc").value.trim(), host: $("f_host").value.trim(),
+        date: $("f_date").value, time: $("f_time").value, timeEnd: $("f_timeEnd").value,
+        genre: $("f_genre").value, slurl: $("f_slurl").value.trim(), lm: $("f_lm").value.trim()
+      };
+      try{
+        await firebaseAPI.setDoc(firebaseAPI.doc(db, "schedule", data.id), data);
+        const i = entries.findIndex(x=>x.id===data.id);
+        if(i>=0) entries[i]=data; else entries.push(data);
+        save(); render();
+        $("editor").style.display = "none";
+        flash("Slot saved ✔");
+      }catch(error){
+        flash("Save failed: " + error.message);
+      }
+    };
 
-render();
+    $("loginBtn").onclick = async () => {
+      if(isAdmin){
+        try{
+          await firebaseAPI.signOut(auth);
+        }catch(error){
+          $("loginErr").textContent = "Logout failed: " + error.message;
+        }
+        return;
+      }
+      $("loginErr").textContent = "";
+      $("loginBox").style.display = $("loginBox").style.display==="flex" ? "none" : "flex";
+      if($("loginBox").style.display === "flex") $("emailInput").focus();
+    };
+    $("doLogin").onclick = async () => {
+      if(!auth){ $("loginErr").textContent = "Firebase is not ready. Reload the page and try again."; return; }
+      try{
+        await firebaseAPI.signInWithEmailAndPassword(auth, $("emailInput").value.trim(), $("pwInput").value);
+        $("loginBox").style.display="none";
+        $("emailInput").value="";
+        $("pwInput").value="";
+        $("loginErr").textContent="";
+        flash("Welcome back, DJ! 🎛️");
+      }catch(error){
+        $("loginErr").textContent = "Login failed: " + error.message;
+      }
+    };
+    $("pwInput").addEventListener("keydown", e=>{ if(e.key==="Enter") $("doLogin").click(); });
+    $("emailInput").addEventListener("keydown", e=>{ if(e.key==="Enter") $("doLogin").click(); });
+
+    $("exportBtn").onclick = () => {
+      const blob = new Blob([JSON.stringify(entries,null,2)],{type:"application/json"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = "dj-schedule.json"; a.click();
+    };
+    $("importBtn").onclick = () => {
+      const inp = document.createElement("input");
+      inp.type="file"; inp.accept=".json";
+      inp.onchange = () => {
+        const r = new FileReader();
+        r.onload = async () => {
+          try{
+            const imported = JSON.parse(r.result);
+            if(!Array.isArray(imported)) throw new Error("Expected a JSON array");
+            const nextEntries = imported.map(entry=>({ ...entry, id: String(entry.id || Date.now().toString(36) + Math.random().toString(36).slice(2)) }));
+            await Promise.all(entries.map(entry=>firebaseAPI.deleteDoc(firebaseAPI.doc(db, "schedule", entry.id))));
+            await Promise.all(nextEntries.map(entry=>firebaseAPI.setDoc(firebaseAPI.doc(db, "schedule", entry.id), entry)));
+            entries = nextEntries; save(); render(); flash("Schedule imported ✔");
+          }catch(error){ flash("Import failed: " + error.message); }
+        };
+        r.readAsText(inp.files[0]);
+      };
+      inp.click();
+    };
+    $("slViewBtn").onclick = () => { slPreview = !slPreview; render(); };
+
+    function flash(msg){
+      const s = $("statusMsg");
+      s.textContent = msg; s.style.display = "block";
+      clearTimeout(s._t); s._t = setTimeout(()=>s.style.display="none", 2500);
+    }
+
+    async function initializeFirebase(){
+      try{
+        const [appAPI, authAPI, firestoreAPI] = await Promise.all([
+          import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js"),
+          import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js"),
+          import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js")
+        ]);
+        firebaseAPI = { ...authAPI, ...firestoreAPI };
+        const firebaseConfig = {
+          apiKey: "AIzaSyDiDb1kbE-HCUqtRxoFynhX6t7X0D3icXY",
+          authDomain: "dj-schedule-board.firebaseapp.com",
+          projectId: "dj-schedule-board",
+          storageBucket: "dj-schedule-board.firebasestorage.app",
+          messagingSenderId: "324584717998",
+          appId: "1:324584717998:web:d8dce2afb63cac617df73f"
+        };
+        const app = appAPI.initializeApp(firebaseConfig);
+        auth = firebaseAPI.getAuth(app);
+        db = firebaseAPI.getFirestore(app);
+        const collectionRef = firebaseAPI.collection(db, "schedule");
+        firebaseReady = true;
+        firebaseAPI.onAuthStateChanged(auth, user=>{
+          isAdmin = !!user;
+          render();
+        }, error=>{
+          isAdmin = false;
+          $("loginErr").textContent = error.message;
+          render();
+        });
+        firebaseAPI.onSnapshot(collectionRef, snapshot=>{
+          entries = snapshot.docs.map(item=>({ ...item.data(), id: item.id }));
+          save();
+          render();
+        }, error=>flash("Firebase schedule error: " + error.message));
+      }catch(error){
+        flash("Firebase could not start: " + error.message);
+        console.error(error);
+      }
+    }
+
+    render();
+    initializeFirebase();
 </script>
 </body>
 </html>
