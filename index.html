@@ -25,6 +25,7 @@
   .toolbar{display:flex;gap:8px;flex-wrap:wrap}
   #loginBox{display:none;gap:8px;align-items:center;background:var(--panel);padding:10px;border-radius:10px;margin:0 auto 16px;max-width:760px;flex-wrap:wrap}
   input,select{background:var(--panel2);border:1px solid #33335c;color:var(--text);padding:8px 10px;border-radius:6px;font-size:.85rem}
+  #f_repeats{width:auto;padding:0;vertical-align:middle;accent-color:var(--accent)}
   input:focus,select:focus{outline:none;border-color:var(--accent)}
   #board{max-width:760px;margin:0 auto}
   /* VERTICAL layout: one slot per row, stacked */
@@ -41,6 +42,7 @@
   .meta div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .meta b{color:var(--dim);font-weight:600;font-size:.72rem;text-transform:uppercase;letter-spacing:1px;margin-right:6px}
   .genre{display:inline-block;background:rgba(0,229,255,.12);color:var(--accent2);padding:2px 10px;border-radius:20px;font-size:.75rem;margin-top:8px}
+  .repeat-note{display:inline-block;color:var(--dim);font-size:.75rem;margin-left:8px}
   .slurl{color:var(--accent2);text-decoration:none;font-size:.8rem}
   .slurl:hover{text-decoration:underline}
   .card-actions{display:flex;gap:6px;margin-top:10px}
@@ -109,6 +111,25 @@
     <div class="field"><label>SLurl (web teleport link)</label><input id="f_slurl" placeholder="http://maps.secondlife.com/secondlife/Region/128/128/22"></div>
     <div class="field"><label>Landmark UUID (in-game teleport)</label><input id="f_lm" placeholder="Inventory: right-click landmark > Copy Asset UUID"></div>
   </div>
+  <div class="field" style="margin-top:12px">
+    <label for="f_repeats"><input id="f_repeats" type="checkbox"> Repeat this gig</label>
+    <div id="repeatOptions" style="display:none">
+      <label for="f_frequency">Repeat interval</label>
+      <select id="f_frequency">
+        <option value="weekly">Weekly</option>
+        <option value="biweekly">Every 2 weeks</option>
+        <option value="triweekly">Every 3 weeks</option>
+        <option value="monthly">Monthly</option>
+      </select>
+      <div id="monthlyOptions" style="display:none">
+        <label for="f_monthlyMode">Monthly rule</label>
+        <select id="f_monthlyMode">
+          <option value="date">Same calendar date</option>
+          <option value="weekday">Same numbered weekday</option>
+        </select>
+      </div>
+    </div>
+  </div>
   <div style="margin-top:16px;display:flex;gap:10px">
     <button class="btn" id="saveBtn">💾 Save Slot</button>
     <button class="btn ghost" id="cancelBtn">Cancel</button>
@@ -145,6 +166,78 @@ function fmtDate(d){
   return new Date(d + "T00:00:00").toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric',year:'numeric'});
 }
 
+function fmtTime(time){
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time || "");
+  if(!match) return time || "—";
+  const hour = Number(match[1]);
+  return `${hour % 12 || 12}:${match[2]} ${hour >= 12 ? "PM" : "AM"}`;
+}
+
+const DAY_MS = 86400000;
+const REPEAT_DAYS = { weekly: 7, biweekly: 14, triweekly: 21 };
+
+function validDate(date){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return false;
+  const parsed = Date.parse(date + "T00:00:00Z");
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0,10) === date;
+}
+
+function addDays(date, count){
+  return new Date(Date.parse(date + "T00:00:00Z") + count * DAY_MS).toISOString().slice(0,10);
+}
+
+function monthDate(anchor, monthsAhead, mode){
+  const original = new Date(anchor + "T00:00:00Z");
+  const target = new Date(Date.UTC(original.getUTCFullYear(), original.getUTCMonth() + monthsAhead, 1));
+  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  let day;
+  if(mode === "weekday"){
+    day = 1 + (original.getUTCDay() - target.getUTCDay() + 7) % 7 + 7 * Math.floor((original.getUTCDate() - 1) / 7);
+    if(day > lastDay) return null;
+  }else{
+    day = Math.min(original.getUTCDate(), lastDay);
+  }
+  target.setUTCDate(day);
+  return target.toISOString().slice(0,10);
+}
+
+function nextRepeatDate(entry, now = new Date()){
+  if(!entry.repeats || !validDate(entry.date)) return entry.date;
+  const frequency = entry.repeatFrequency || "weekly";
+  const interval = REPEAT_DAYS[frequency];
+  if(frequency !== "monthly" && !interval) return entry.date;
+  const anchor = new Date(entry.date + "T00:00:00Z");
+  const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  const monthOffset = (today.getUTCFullYear() - anchor.getUTCFullYear()) * 12 + today.getUTCMonth() - anchor.getUTCMonth();
+  const dayOffset = Math.floor((today.getTime() - anchor.getTime()) / DAY_MS);
+  let index = frequency === "monthly"
+    ? Math.max(0, monthOffset - 1)
+    : Math.max(0, Math.floor(dayOffset / interval) - 1);
+
+  for(let attempt = 0; attempt < 2400; attempt++, index++){
+    const date = frequency === "monthly"
+      ? monthDate(entry.date, index, entry.monthlyMode)
+      : addDays(entry.date, index * interval);
+    if(!date) continue;
+
+    const start = new Date(date + "T" + (entry.time || "00:00"));
+    let end = start;
+    if(entry.timeEnd){
+      end = new Date(date + "T" + entry.timeEnd);
+      if(entry.timeEnd < entry.time) end.setDate(end.getDate() + 1);
+    }
+    if(end > now) return date;
+  }
+  return entry.date;
+}
+
+function repeatLabel(entry){
+  if(!entry.repeats) return "";
+  const labels = { weekly: "Weekly", biweekly: "Every 2 weeks", triweekly: "Every 3 weeks", monthly: "Monthly" };
+  const label = labels[entry.repeatFrequency || "weekly"] || "Repeating";
+  return label + (entry.repeatFrequency === "monthly" ? (entry.monthlyMode === "weekday" ? " · numbered weekday" : " · calendar date") : "");
+}
+
 /* Avatar: SL texture UUID -> secondlife.com/app/image, URL as-is,
    otherwise generated initials avatar (no external dependency) */
 function avatarFor(e){
@@ -165,7 +258,7 @@ function slProfile(name){
 }
 
 function render(){
-  entries.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
+  entries.sort((a,b)=>(nextRepeatDate(a)+a.time).localeCompare(nextRepeatDate(b)+b.time));
   const board = $("board");
   board.innerHTML = "";
   if(!entries.length){
@@ -176,16 +269,17 @@ function render(){
     el.className = "slot";
     const slurlLink = e.slurl ? `<a class="slurl" href="${esc(e.slurl)}" target="_blank">🌐 Web teleport</a>` : "";
     const lmNote = e.lm ? `<div class="lm-note">📍 Landmark available — ${(inSL||slPreview) ? "tap the bar below the board" : "touch the board in-world"}</div>` : "";
+    const repeatNote = e.repeats ? `<span class="repeat-note">${esc(repeatLabel(e))}</span>` : "";
     el.innerHTML = `
       <div class="slot-body">
         <h2>🎧 <a href="${slProfile(e.dj)}" target="_blank" rel="noopener">${esc(e.dj)}</a></h2>
         <div class="meta">
           <div><b>Location</b>${esc(e.loc)}</div>
           <div><b>Host</b>${esc(e.host)}</div>
-          <div><b>Date</b>${fmtDate(e.date)}</div>
-          <div><b>Time</b>${esc(e.time)}${e.timeEnd ? " – " + esc(e.timeEnd) : ""}</div>
+          <div><b>Date</b>${fmtDate(nextRepeatDate(e))}</div>
+          <div><b>Time</b>${esc(fmtTime(e.time))}${e.timeEnd ? " – " + esc(fmtTime(e.timeEnd)) : ""}</div>
         </div>
-        <span class="genre">${esc(e.genre)}</span>
+        <span class="genre">${esc(e.genre)}</span>${repeatNote}
         ${slurlLink ? `<div style="margin-top:6px">${slurlLink}</div>` : ""}
         ${lmNote}
         ${isAdmin ? `<div class="card-actions">
@@ -211,6 +305,10 @@ function editEntry(id){
   $("editorTitle").textContent = "Edit Schedule Slot";
   for(const k of ["id","dj","avatar","loc","host","date","time","timeEnd","genre","slurl","lm"])
     $("f_"+k).value = e[k] || "";
+  $("f_repeats").checked = !!e.repeats;
+  $("f_frequency").value = e.repeatFrequency || "weekly";
+  $("f_monthlyMode").value = e.monthlyMode || "date";
+  updateRepeatControls();
   $("editor").style.display = "block";
   $("editor").scrollIntoView({behavior:"smooth"});
 }
@@ -228,11 +326,22 @@ async function delEntry(id){
       $("editorTitle").textContent = "Add Schedule Slot";
       ["f_dj","f_avatar","f_loc","f_host","f_date","f_time","f_timeEnd","f_slurl","f_lm"].forEach(i=>$(i).value="");
       $("f_genre").value = "";
+      $("f_repeats").checked = false;
+      $("f_frequency").value = "weekly";
+      $("f_monthlyMode").value = "date";
+      updateRepeatControls();
       $("f_id").value = "";
       $("editor").style.display = "block";
       $("editor").scrollIntoView({behavior:"smooth"});
     };
     $("cancelBtn").onclick = () => $("editor").style.display = "none";
+
+    function updateRepeatControls(){
+      $("repeatOptions").style.display = $("f_repeats").checked ? "block" : "none";
+      $("monthlyOptions").style.display = $("f_repeats").checked && $("f_frequency").value === "monthly" ? "block" : "none";
+    }
+    $("f_repeats").onchange = updateRepeatControls;
+    $("f_frequency").onchange = updateRepeatControls;
 
     $("saveBtn").onclick = async () => {
       for(const k of ["dj","loc","host","date","time","genre"]){
@@ -243,7 +352,8 @@ async function delEntry(id){
         dj: $("f_dj").value.trim(), avatar: $("f_avatar").value.trim(),
         loc: $("f_loc").value.trim(), host: $("f_host").value.trim(),
         date: $("f_date").value, time: $("f_time").value, timeEnd: $("f_timeEnd").value,
-        genre: $("f_genre").value, slurl: $("f_slurl").value.trim(), lm: $("f_lm").value.trim()
+        genre: $("f_genre").value, slurl: $("f_slurl").value.trim(), lm: $("f_lm").value.trim(),
+        repeats: $("f_repeats").checked, repeatFrequency: $("f_frequency").value, monthlyMode: $("f_monthlyMode").value
       };
       try{
         await firebaseAPI.setDoc(firebaseAPI.doc(db, "schedule", data.id), data);
