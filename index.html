@@ -24,6 +24,8 @@
   .btn.good{border-color:var(--good);color:var(--good);background:transparent;border:1px solid var(--good)}
   .toolbar{display:flex;gap:8px;flex-wrap:wrap}
   #loginBox{display:none;gap:8px;align-items:center;background:var(--panel);padding:10px;border-radius:10px;margin-bottom:16px;flex-wrap:wrap}
+  #connectionStatus{color:var(--dim);font-size:.8rem;margin:-8px 0 16px}
+  #connectionStatus.error{color:var(--bad)}
   input,select{background:var(--panel2);border:1px solid #33335c;color:var(--text);padding:8px 10px;border-radius:6px;font-size:.85rem}
   input:focus,select:focus{outline:none;border-color:var(--accent)}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:16px}
@@ -68,11 +70,13 @@
 </header>
 
 <div id="loginBox">
-  <span style="font-size:.85rem;color:var(--dim)">DJ password:</span>
-  <input type="password" id="pwInput" placeholder="Enter password">
+  <input type="email" id="emailInput" placeholder="DJ email" autocomplete="username">
+  <input type="password" id="pwInput" placeholder="Password" autocomplete="current-password">
   <button class="btn small" id="doLogin">Login</button>
   <span id="loginErr" style="color:var(--bad);font-size:.8rem"></span>
 </div>
+
+<div id="connectionStatus" role="status">Connecting to Firebase…</div>
 
 <div id="editor">
   <h3 id="editorTitle">Add Schedule Slot</h3>
@@ -108,16 +112,52 @@
 
 <script>
 /* ================= CONFIG ================= */
-const ADMIN_PASSWORD = "djadmin";   // <-- CHANGE THIS to your DJ password
-const LS_KEY = "djScheduleBoard_v1";
+let entries = [];
+let isAdmin = false;
+let loaded = false;
+let api;
+let auth;
+let db;
+let collectionRef;
 
-/* ================= STATE ================= */
-let entries = JSON.parse(localStorage.getItem(LS_KEY) || "[]");
-let isAdmin = sessionStorage.getItem("djAdmin") === "1";
+$("loginBtn").disabled = true;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s??"").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const save = () => localStorage.setItem(LS_KEY, JSON.stringify(entries));
+
+function fromFirestore(item){
+  const data = item.data();
+  return {
+    ...data,
+    id: item.id,
+    loc: data.location ?? data.loc ?? "",
+    time: data.start ?? data.time ?? "",
+    timeEnd: data.end ?? data.timeEnd ?? "",
+    lm: data.landmark ?? data.lm ?? ""
+  };
+}
+
+function toFirestore(entry){
+  const {id, loc, time, timeEnd, lm, ...extra} = entry;
+  return {
+    ...extra,
+    dj: entry.dj,
+    location: loc,
+    host: entry.host,
+    date: entry.date,
+    start: time,
+    end: timeEnd,
+    genre: entry.genre,
+    slurl: entry.slurl,
+    landmark: lm
+  };
+}
+
+function setConnectionStatus(message, error = false){
+  const status = $("connectionStatus");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
 
 function fmtDate(d){
   if(!d) return "—";
@@ -129,10 +169,11 @@ function render(){
   entries.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
   const board = $("board");
   board.innerHTML = "";
-  if(!entries.length){
+  if(!loaded){
+    board.innerHTML = `<div class="empty">Connecting to schedule…</div>`;
+  } else if(!entries.length){
     board.innerHTML = `<div class="empty">No events scheduled yet. 🎶<br><small>Log in as DJ to add slots.</small></div>`;
-  }
-  for(const e of entries){
+  } else for(const e of entries){
     const card = document.createElement("div");
     card.className = "card";
     const lmBtn = (isAdmin && e.lm)
@@ -162,6 +203,7 @@ function render(){
   $("loginBtn").textContent = isAdmin ? "🔓 Logout" : "🔒 DJ Login";
   $("modeBadge").textContent = isAdmin ? "EDIT MODE" : "VIEW ONLY";
   $("modeBadge").className = "mode-badge" + (isAdmin ? "" : " view");
+  $("exportBtn").disabled = !loaded;
 }
 
 /* Landmark give in SL: uses the llinventory scheme — works inside Second Life media */
@@ -180,10 +222,14 @@ function editEntry(id){
   $("editor").style.display = "block";
   $("editor").scrollIntoView({behavior:"smooth"});
 }
-function delEntry(id){
+async function delEntry(id){
   if(!confirm("Delete this slot?")) return;
-  entries = entries.filter(x=>x.id!==id);
-  save(); render(); flash("Slot deleted");
+  try{
+    await api.deleteDoc(api.doc(db, "schedule", id));
+    flash("Slot deleted");
+  }catch(error){
+    flash("Delete failed: " + error.message);
+  }
 }
 $("addBtn").onclick = () => {
   $("editorTitle").textContent = "Add Schedule Slot";
@@ -195,7 +241,7 @@ $("addBtn").onclick = () => {
 };
 $("cancelBtn").onclick = () => $("editor").style.display = "none";
 
-$("saveBtn").onclick = () => {
+$("saveBtn").onclick = async () => {
   const req = ["dj","loc","host","date","time","genre"];
   for(const k of req){
     if(!$("f_"+k).value.trim()){ flash("Please fill: " + k.toUpperCase()); return; }
@@ -206,25 +252,44 @@ $("saveBtn").onclick = () => {
     date: $("f_date").value, time: $("f_time").value, timeEnd: $("f_timeEnd").value,
     genre: $("f_genre").value, slurl: $("f_slurl").value.trim(), lm: $("f_lm").value.trim()
   };
-  const i = entries.findIndex(x=>x.id===data.id);
-  if(i>=0) entries[i]=data; else entries.push(data);
-  save(); render();
-  $("editor").style.display = "none";
-  flash("Slot saved ✔");
+  try{
+    if(data.id){
+      await api.updateDoc(api.doc(db, "schedule", data.id), toFirestore(data));
+    } else {
+      await api.addDoc(collectionRef, toFirestore(data));
+    }
+    $("editor").style.display = "none";
+    flash("Slot saved to Firebase ✔");
+  }catch(error){
+    flash("Save failed: " + error.message);
+  }
 };
 
 /* login */
-$("loginBtn").onclick = () => {
-  if(isAdmin){ isAdmin=false; sessionStorage.removeItem("djAdmin"); render(); return; }
+$("loginBtn").onclick = async () => {
+  if(isAdmin){
+    try{
+      await api.signOut(auth);
+    }catch(error){
+      flash("Logout failed: " + error.message);
+    }
+    return;
+  }
   $("loginBox").style.display = $("loginBox").style.display==="flex" ? "none" : "flex";
 };
-$("doLogin").onclick = () => {
-  if($("pwInput").value === ADMIN_PASSWORD){
-    isAdmin = true; sessionStorage.setItem("djAdmin","1");
-    $("loginBox").style.display="none"; $("pwInput").value=""; $("loginErr").textContent="";
-    render(); flash("Welcome back, DJ! 🎛️");
-  } else {
-    $("loginErr").textContent = "Wrong password";
+$("doLogin").onclick = async () => {
+  $("loginErr").textContent = "";
+  try{
+    await api.signInWithEmailAndPassword(
+      auth,
+      $("emailInput").value.trim(),
+      $("pwInput").value
+    );
+    $("loginBox").style.display = "none";
+    $("pwInput").value = "";
+    flash("Logged in as DJ");
+  }catch(error){
+    $("loginErr").textContent = "Login failed: " + error.message;
   }
 };
 $("pwInput").addEventListener("keydown", e=>{ if(e.key==="Enter") $("doLogin").click(); });
@@ -238,15 +303,22 @@ $("exportBtn").onclick = () => {
 $("importBtn").onclick = () => {
   const inp = document.createElement("input");
   inp.type="file"; inp.accept=".json";
-  inp.onchange = () => {
-    const r = new FileReader();
-    r.onload = () => {
-      try{
-        const data = JSON.parse(r.result);
-        if(Array.isArray(data)){ entries = data; save(); render(); flash("Schedule imported ✔"); }
-      }catch(e){ flash("Invalid file"); }
-    };
-    r.readAsText(inp.files[0]);
+  inp.onchange = async () => {
+    try{
+      const data = JSON.parse(await inp.files[0].text());
+      if(!Array.isArray(data)) throw new Error("Expected a JSON array");
+      for(let offset = 0; offset < data.length; offset += 500){
+        const batch = api.writeBatch(db);
+        for(const entry of data.slice(offset, offset + 500)){
+          const id = String(entry.id || api.doc(collectionRef).id);
+          batch.set(api.doc(db, "schedule", id), toFirestore({...entry, id}));
+        }
+        await batch.commit();
+      }
+      flash("Schedule imported to Firebase ✔");
+    }catch(error){
+      flash("Import failed: " + error.message);
+    }
   };
   inp.click();
 };
@@ -258,6 +330,72 @@ function flash(msg){
 }
 
 render();
+
+async function initializeFirebase(){
+  try{
+    const [appAPI, authAPI, firestoreAPI] = await Promise.all([
+      import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js"),
+      import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js"),
+      import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js")
+    ]);
+    api = {...authAPI, ...firestoreAPI};
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyDiDb1kbE-HCUqtRxoFynhX6t7X0D3icXY",
+      authDomain: "dj-schedule-board.firebaseapp.com",
+      projectId: "dj-schedule-board",
+      storageBucket: "dj-schedule-board.firebasestorage.app",
+      messagingSenderId: "324584717998",
+      appId: "1:324584717998:web:d8dce2afb63cac617df73f"
+    };
+
+    const app = appAPI.initializeApp(firebaseConfig);
+    auth = api.getAuth(app);
+    db = api.getFirestore(app);
+    collectionRef = api.collection(db, "schedule");
+
+    $("loginBtn").disabled = false;
+
+    api.onAuthStateChanged(auth, user => {
+      isAdmin = !!user;
+      if(isAdmin){
+        $("loginBox").style.display = "none";
+        $("pwInput").value = "";
+      }
+      render();
+    }, error => {
+      isAdmin = false;
+      setConnectionStatus("Authentication error: " + error.message, true);
+      render();
+    });
+
+    api.onSnapshot(collectionRef, {includeMetadataChanges: true}, snapshot => {
+      entries = snapshot.docs.map(fromFirestore);
+      loaded = true;
+      setConnectionStatus(
+        snapshot.metadata.hasPendingWrites
+          ? "Saving changes to Firebase…"
+          : snapshot.metadata.fromCache
+            ? "Showing cached Firebase data; waiting for server confirmation…"
+            : "Live Firebase schedule"
+      );
+      render();
+    }, error => {
+      setConnectionStatus("Firestore error: " + error.message, true);
+      if(!loaded){
+        $("board").innerHTML = `<div class="empty">Schedule could not be loaded. Check the Firebase connection.</div>`;
+      }
+    });
+  }catch(error){
+    setConnectionStatus("Firebase could not start: " + error.message, true);
+    if(!loaded){
+      $("board").innerHTML = `<div class="empty">Schedule could not be loaded. Check the Firebase connection.</div>`;
+    }
+    console.error(error);
+  }
+}
+
+initializeFirebase();
 </script>
 </body>
 </html>
